@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """万能视频下载器 Web版 — Render 免费部署。贴链接解析、清晰度多档、无水印、时段、MP3、H.264转码、中英切换。"""
 import os, re, json, uuid, shutil, subprocess, tempfile, ipaddress, socket
-from urllib.parse import urlparse
-from flask import Flask, request, jsonify, send_file, abort
+import urllib.request
+from urllib.parse import urlparse, quote
+from flask import Flask, request, jsonify, send_file, abort, Response
 import yt_dlp
 from yt_dlp.utils import download_range_func
 
@@ -26,6 +27,49 @@ def safe_url(u):
         return True
     except Exception:
         return False
+
+_URL_RE = re.compile(r"https?://[^\s<>\"'，。；：、）】》」』]+", re.I)
+# 裸短链/裸域名：v.douyin.com/xxx、b23.tv/xxx、xhslink.com/xxx、youtu.be/xxx 等
+_BARE_RE = re.compile(
+    r"(?<![\w@./-])((?:[a-z0-9-]+\.)+(?:com|cn|tv|net|org|io|me|cc|be|link|site|app|top|xyz)"
+    r"(?:/[^\s<>\"'，。；：、）】》」』]*)?)", re.I)
+_TRAIL = ".,;:!?，。；：、）】》」』\"'"
+
+def normalize_url(url):
+    """抖音精选/发现等页面带 modal_id 参数时，改写成标准视频链接。"""
+    try:
+        p = urlparse(url)
+        host = (p.hostname or "").lower()
+        if host.endswith("douyin.com"):
+            m = re.search(r"(?:^|[?&])modal_id=(\d{6,})", p.query or "")
+            if m:
+                return f"https://www.douyin.com/video/{m.group(1)}"
+    except Exception:
+        pass
+    return url
+
+def extract_url(text):
+    """从整段分享文本（抖音口令等）里提取第一个链接；提取不到返回 None。"""
+    if not text:
+        return None
+    text = str(text).strip()
+    m = _URL_RE.search(text)
+    if m:
+        return normalize_url(m.group(0).rstrip(_TRAIL))
+    m = _BARE_RE.search(text)
+    if m:
+        cand = m.group(1).rstrip(_TRAIL)
+        # 必须带路径才算链接，避免把 g@O.xs、12/21 这类口令碎片误认
+        if "/" in cand and len(cand.split("/", 1)[1]) >= 2:
+            return normalize_url("https://" + cand)
+    return None
+
+def no_link_error(lang):
+    if lang == "en":
+        return ("No link found in that text. In Douyin, tap Share → Copy link, "
+                "then paste the whole copied text here.")
+    return ("没找到链接。抖音里点「分享」→「复制链接」，把复制的整段文字粘贴到这里就行，"
+            "不用自己删多余的字。")
 
 def ydl_opts(extra=None):
     o = {"quiet": True, "no_warnings": True, "noplaylist": True,
@@ -51,16 +95,56 @@ def index():
 def healthz():
     return "ok"
 
+@app.route("/api/thumb")
+def thumb():
+    """封面图后端代理：绕过 B站等平台防盗链。"""
+    url = request.args.get("u", "")
+    if not safe_url(url):
+        abort(400)
+    host = (urlparse(url).hostname or "").lower()
+    referer = "https://www.bilibili.com/" if "hdslb.com" in host or "bilibili" in host else \
+              "https://www.douyin.com/" if "douyin" in host or "byteimg" in host else \
+              "https://www.youtube.com/" if "ytimg" in host else None
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36"}
+    if referer:
+        headers["Referer"] = referer
+    try:
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as r:
+            ctype = r.headers.get_content_type() or ""
+            if not ctype.startswith("image/"):
+                abort(502)
+            data = r.read(5 * 1048576 + 1)
+        if len(data) > 5 * 1048576:
+            abort(502)
+    except Exception:
+        abort(502)
+    resp = Response(data, content_type=ctype)
+    resp.headers["Cache-Control"] = "public, max-age=86400"
+    return resp
+
 @app.route("/api/parse", methods=["POST"])
 def parse():
-    url = (request.json or {}).get("url", "").strip()
-    if not safe_url(url):
-        return jsonify(error="链接无效 / Invalid URL"), 400
+    d = request.json or {}
+    lang = d.get("lang") or "zh"
+    url = extract_url(d.get("url", ""))
+    if not url or not safe_url(url):
+        return jsonify(error=no_link_error(lang)), 400
     try:
         with yt_dlp.YoutubeDL(ydl_opts()) as y:
             info = y.extract_info(url, download=False)
     except Exception as e:
-        return jsonify(error=f"解析失败：{str(e)[:300]}"), 400
+        if "douyin.com" in url:
+            if lang == "en":
+                return jsonify(error="Douyin may require login for this video, so the server "
+                                     "could not parse it. Try Share → Copy link in the Douyin "
+                                     "app and paste that instead, or use the desktop version."), 400
+            return jsonify(error="这个抖音视频可能需要登录才能看，服务器解析不到。"
+                                 "可以到抖音 App 点「分享」→「复制链接」再粘贴试试，"
+                                 "还不行就用桌面版下载。"), 400
+        head = "Parse failed: " if lang == "en" else "解析失败："
+        return jsonify(error=f"{head}{str(e)[:300]}"), 400
     if info.get("_type") == "playlist" and info.get("entries"):
         info = info["entries"][0]
     heights = {}
@@ -75,25 +159,26 @@ def parse():
     qualities = [{"height": h, "label": f"{h}p",
                   "size_mb": round((f.get("filesize") or f.get("filesize_approx") or 0) / 1048576, 1) or None}
                  for h, (_, f) in sorted(heights.items(), reverse=True)]
-    return jsonify(title=info.get("title"), uploader=info.get("uploader"),
+    return jsonify(url=url, title=info.get("title"), uploader=info.get("uploader"),
                    duration=info.get("duration"), thumbnail=info.get("thumbnail"),
                    qualities=qualities)
 
 @app.route("/api/download", methods=["POST"])
 def download():
     d = request.json or {}
-    url = d.get("url", "").strip()
-    if not safe_url(url):
-        return jsonify(error="链接无效 / Invalid URL"), 400
+    lang = d.get("lang") or "zh"
+    url = extract_url(d.get("url", ""))
+    if not url or not safe_url(url):
+        return jsonify(error=no_link_error(lang)), 400
     audio = d.get("audio")  # "mp3" / "m4a" / None
     height = d.get("height")
     try:
         start = parse_time(d.get("start")) or 0
         end = parse_time(d.get("end"))
     except Exception:
-        return jsonify(error="时间格式不对 / Bad time format"), 400
+        return jsonify(error="Bad time format" if lang=="en" else "时间格式不对"), 400
     if end is not None and end <= start:
-        return jsonify(error="结束时间必须大于开始 / End must be after start"), 400
+        return jsonify(error="End must be after start" if lang=="en" else "结束时间必须大于开始"), 400
     tmp = tempfile.mkdtemp(prefix="udw-")
     try:
         if audio:
@@ -142,7 +227,7 @@ def download():
         files = [os.path.join(tmp, f) for f in os.listdir(tmp)
                  if not f.endswith((".part", ".ytdl"))]
         if not files:
-            return jsonify(error="下载失败或文件超过上限 / Download failed or too large"), 400
+            return jsonify(error="Download failed or file too large" if lang=="en" else "下载失败或文件超过上限"), 400
         path = max(files, key=os.path.getsize)
         if not audio:
             path = ensure_h264(path, tmp)
@@ -152,7 +237,8 @@ def download():
         return resp
     except Exception as e:
         shutil.rmtree(tmp, ignore_errors=True)
-        return jsonify(error=f"下载失败：{str(e)[:300]}"), 400
+        head="Download failed: " if lang=="en" else "下载失败："
+        return jsonify(error=f"{head}{str(e)[:300]}"), 400
 
 def ensure_h264(path, tmp):
     """非 H.264 自动转码为通用 MP4，下载即播。"""
@@ -204,7 +290,7 @@ label{opacity:.85}.time{width:110px}</style></head><body><div class="wrap">
 <div class="sub" data-zh="1000+ 网站 · 无水印 · 清晰度多档 · 自定义时段 · 下载即播" data-en="1000+ sites · No watermark · Multi-quality · Custom clips · Plays instantly">1000+ 网站 · 无水印 · 清晰度多档 · 自定义时段 · 下载即播</div>
 <input id="url" placeholder="贴视频链接 / Paste video link">
 <div class="row"><button id="parse" data-zh="解析视频" data-en="Parse">解析视频</button></div>
-<div class="card" id="card"><img id="thumb"><h3 id="title"></h3><div id="meta"></div>
+<div class="card" id="card"><img id="thumb" referrerpolicy="no-referrer" alt=""><h3 id="title"></h3><div id="meta"></div>
 <div class="q" id="qualities"></div>
 <div class="row"><label data-zh="时段：从" data-en="Clip: from">时段：从</label>
 <input class="time" id="start" placeholder="0"><label data-zh="到" data-en="to">到</label>
@@ -217,14 +303,20 @@ label{opacity:.85}.time{width:110px}</style></head><body><div class="wrap">
 let lang=localStorage.getItem('lang')||'zh',sel=null,info=null;
 const $=id=>document.getElementById(id);
 function applyLang(){document.querySelectorAll('[data-zh]').forEach(e=>e.textContent=e.dataset[lang]);
-$('lang').value=lang;localStorage.setItem('lang',lang);document.title=lang=='zh'?'万能视频下载器':'Universal Video Downloader';}
+$('lang').value=lang;localStorage.setItem('lang',lang);document.title=lang=='zh'?'万能视频下载器':'Universal Video Downloader';
+$('url').placeholder=lang=='zh'?'贴视频链接，或抖音分享复制的整段文字':'Paste a video link, or the whole copied share text';}
 $('lang').onchange=e=>{lang=e.target.value;applyLang();renderQ();};applyLang();
 function msg(t){$('msg').textContent=t;}
 $('parse').onclick=async()=>{msg(lang=='zh'?'解析中…':'Parsing…');$('parse').disabled=true;
  try{let r=await fetch('/api/parse',{method:'POST',headers:{'Content-Type':'application/json'},
- body:JSON.stringify({url:$('url').value})});info=await r.json();
+ body:JSON.stringify({url:$('url').value,lang:lang})});info=await r.json();
  if(info.error)throw info.error;
- $('card').style.display='block';$('thumb').src=info.thumbnail||'';
+ if(info.url)$('url').value=info.url;
+ $('card').style.display='block';
+ let th=$('thumb');
+ if(info.thumbnail){th.style.display='';th.onerror=()=>{th.style.display='none';};
+  th.src='/api/thumb?u='+encodeURIComponent(info.thumbnail);}
+ else th.style.display='none';
  $('title').textContent=info.title||'';
  $('meta').textContent=(info.uploader||'')+' · '+Math.round((info.duration||0)/60)+' min';
  sel=info.qualities[0]?{height:info.qualities[0].height}:null;renderQ();msg('');
@@ -240,7 +332,7 @@ function renderQ(){if(!info)return;let q=$('qualities');q.innerHTML='';
   b.onclick=()=>{sel={audio:a};renderQ();};q.appendChild(b);});}
 $('dl').onclick=async()=>{msg(lang=='zh'?'下载中，大文件请耐心等…':'Downloading, please wait…');$('dl').disabled=true;
  try{let r=await fetch('/api/download',{method:'POST',headers:{'Content-Type':'application/json'},
- body:JSON.stringify({url:$('url').value,height:sel&&sel.height,audio:sel&&sel.audio,
+ body:JSON.stringify({url:$('url').value,lang:lang,height:sel&&sel.height,audio:sel&&sel.audio,
  start:$('start').value,end:$('end').value})});
  if(!r.ok){let j=await r.json().catch(()=>({}));throw j.error||r.status;}
  let blob=await r.blob();let a=document.createElement('a');
