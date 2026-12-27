@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: universal-video-downloader
+    runtime: docker
+    plan: free
+    healthCheckPath: /healthz
+    envVars:
+      - key: MAX_MB
+        value: "400"
